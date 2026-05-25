@@ -31,6 +31,7 @@ Brainstorm BIDS App — MEG/EEG Pipeline
 USAGE:
   brainstorm-pipeline <bids_dir> <output_dir> participant [OPTIONS]
   brainstorm-pipeline aggregate [OPTIONS]
+  brainstorm-pipeline group [OPTIONS]
 
 PARTICIPANT MODE (per-subject processing):
   Positional:
@@ -46,6 +47,10 @@ PARTICIPANT MODE (per-subject processing):
     --nvertices N               Cortex downsampling vertices (default: 15000)
     --bst-db-dir PATH           Throwaway protocol DB location (default: $SLURM_TMPDIR/brainstorm_db or /tmp/brainstorm_db)
     --bst-dir PATH              Override Brainstorm source tree (default: /opt/brainstorm3)
+    --script PATH               Run a custom user .m script after the base --module stage.
+                                In this mode --module is the base stop position (default: import)
+                                and the script gets sFilesRaw/sFilesRest/sFilesBand/sFilesSrc,
+                                SubjectName, BidsDir, OutputDir, ProtocolName in scope.
 
 AGGREGATE MODE (combine per-subject exports):
   Required:
@@ -54,6 +59,16 @@ AGGREGATE MODE (combine per-subject exports):
 
   Optional:
     --output-zip PATH           Export group protocol to this .zip
+    --bst-db-dir PATH           Protocol database location
+
+GROUP MODE (group-level average across per-subject exports):
+  Required:
+    --zip-dir PATH              Directory containing sub-*_brainstorm.zip files
+                                (per-subject bst-timefreq exports)
+    --protocol-name NAME        Name for the group protocol
+
+  Optional:
+    --output-zip PATH           Export the averaged group protocol to this .zip
     --bst-db-dir PATH           Protocol database location
 
 EXAMPLES:
@@ -162,6 +177,7 @@ run_participant() {
     local nvertices=15000
     local bst_db_dir=""
     local bst_dir_override=""
+    local script_path=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -170,6 +186,7 @@ run_participant() {
             --nvertices)         nvertices="$2"; shift 2 ;;
             --bst-db-dir)        bst_db_dir="$2"; shift 2 ;;
             --bst-dir)           bst_dir_override="$2"; shift 2 ;;
+            --script)            script_path="$2"; shift 2 ;;
             *) echo "Unknown option: $1"; usage; exit 1 ;;
         esac
     done
@@ -180,6 +197,11 @@ run_participant() {
         usage
         exit 1
     fi
+    # In custom-script mode, --module is the base stop position before the
+    # user script runs (default: import).
+    if [[ -n "$script_path" ]] && [[ -z "$module" ]]; then
+        module="import"
+    fi
     if [[ -z "$module" ]]; then
         echo "ERROR: --module is required (import|preprocess|source|timefreq)"
         usage
@@ -187,6 +209,10 @@ run_participant() {
     fi
     if [[ ! "$module" =~ ^(import|preprocess|source|timefreq)$ ]]; then
         echo "ERROR: --module must be one of: import, preprocess, source, timefreq"
+        exit 1
+    fi
+    if [[ -n "$script_path" ]] && [[ ! -f "$script_path" ]]; then
+        echo "ERROR: --script file not found: $script_path"
         exit 1
     fi
 
@@ -214,10 +240,18 @@ run_participant() {
     echo " BstDir:      ${use_bst_dir}"
     echo " BstDbDir:    ${bst_db_dir}"
     echo " NVertices:   ${nvertices}"
+    [[ -n "$script_path" ]] && echo " Script:      ${script_path} (base stage: ${module})"
     echo "═══════════════════════════════════════════════════════════════════"
 
-    # Build MATLAB command
-    local matlab_code="addpath('${use_bst_dir}'); addpath('${SCRIPTS_DIR}'); bst_single_subject('${bids_dir}', '${output_dir}', '${participant_label}', '${module}', 'BstDir', '${use_bst_dir}', 'BstDbDir', '${bst_db_dir}', 'NVertices', ${nvertices});"
+    # Build MATLAB command. With --script, run the base pipeline up to
+    # --module, then execute the user script; otherwise run the standard
+    # stop-position pipeline.
+    local matlab_code
+    if [[ -n "$script_path" ]]; then
+        matlab_code="addpath('${use_bst_dir}'); addpath('${SCRIPTS_DIR}'); bst_run_custom_script('${bids_dir}', '${output_dir}', '${participant_label}', '${script_path}', 'BaseModule', '${module}', 'BstDir', '${use_bst_dir}', 'BstDbDir', '${bst_db_dir}', 'NVertices', ${nvertices});"
+    else
+        matlab_code="addpath('${use_bst_dir}'); addpath('${SCRIPTS_DIR}'); bst_single_subject('${bids_dir}', '${output_dir}', '${participant_label}', '${module}', 'BstDir', '${use_bst_dir}', 'BstDbDir', '${bst_db_dir}', 'NVertices', ${nvertices});"
+    fi
     run_matlab "$matlab_code"
     local exit_code=$?
 
@@ -302,6 +336,73 @@ run_aggregate() {
     fi
 }
 
+# ─── Group mode ──────────────────────────────────────────────────────────────
+run_group() {
+    shift  # remove 'group'
+
+    local zip_dir=""
+    local protocol_name=""
+    local output_zip=""
+    local bst_db_dir=""
+    local bst_dir_override=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --zip-dir)         zip_dir="$2"; shift 2 ;;
+            --protocol-name)   protocol_name="$2"; shift 2 ;;
+            --output-zip)      output_zip="$2"; shift 2 ;;
+            --bst-db-dir)      bst_db_dir="$2"; shift 2 ;;
+            --bst-dir)         bst_dir_override="$2"; shift 2 ;;
+            *) echo "Unknown option: $1"; usage; exit 1 ;;
+        esac
+    done
+
+    if [[ -z "$zip_dir" ]]; then
+        echo "ERROR: --zip-dir is required for group mode"
+        exit 1
+    fi
+    if [[ -z "$protocol_name" ]]; then
+        echo "ERROR: --protocol-name is required for group mode"
+        exit 1
+    fi
+
+    local use_bst_dir="${bst_dir_override:-${BST_DIR}}"
+    if [[ -z "$bst_db_dir" ]]; then
+        if [[ -n "${SLURM_TMPDIR:-}" ]]; then
+            bst_db_dir="${SLURM_TMPDIR}/brainstorm_db"
+        else
+            bst_db_dir="/tmp/brainstorm_db"
+        fi
+    fi
+
+    echo "═══════════════════════════════════════════════════════════════════"
+    echo " Brainstorm BIDS App — Group Mode"
+    echo "═══════════════════════════════════════════════════════════════════"
+    echo " Zip dir:       ${zip_dir}"
+    echo " Protocol:      ${protocol_name}"
+    echo " Output zip:    ${output_zip:-<none>}"
+    echo " BstDir:        ${use_bst_dir}"
+    echo " BstDbDir:      ${bst_db_dir}"
+    echo "═══════════════════════════════════════════════════════════════════"
+
+    local output_arg=""
+    if [[ -n "$output_zip" ]]; then
+        output_arg="'OutputZip', '${output_zip}', "
+    fi
+
+    local matlab_code="addpath('${use_bst_dir}'); addpath('${SCRIPTS_DIR}'); bst_group_analysis('${zip_dir}', '${protocol_name}', 'BstDir', '${use_bst_dir}', 'BstDbDir', '${bst_db_dir}', ${output_arg});"
+    run_matlab "$matlab_code"
+    local exit_code=$?
+
+    if [[ $exit_code -eq 0 ]]; then
+        echo ""
+        echo "Group analysis completed: ${protocol_name}"
+    else
+        echo "ERROR: Group analysis failed (exit code: ${exit_code})"
+        exit $exit_code
+    fi
+}
+
 # ─── Main dispatch ───────────────────────────────────────────────────────────
 main() {
     if [[ $# -eq 0 ]] || [[ "$1" == "--help" ]] || [[ "$1" == "-h" ]]; then
@@ -315,12 +416,15 @@ main() {
     # Dispatch based on mode
     # BIDS App: <bids_dir> <output_dir> participant ...
     # Aggregate: aggregate ...
+    # Group:     group ...
     if [[ "$1" == "aggregate" ]]; then
         run_aggregate "$@"
+    elif [[ "$1" == "group" ]]; then
+        run_group "$@"
     elif [[ $# -ge 3 ]] && [[ "$3" == "participant" ]]; then
         run_participant "$@"
     else
-        echo "ERROR: Unrecognized command. Expected 'participant' or 'aggregate' mode."
+        echo "ERROR: Unrecognized command. Expected 'participant', 'aggregate', or 'group' mode."
         echo ""
         usage
         exit 1
